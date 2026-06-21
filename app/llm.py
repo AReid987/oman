@@ -1,16 +1,25 @@
+#
+ # File: llm.py                                                                #
+ # Project: OMAN                                                               #
+ # Created Date: Su Apr 2025                                                   #
+ # Author: <<author>                                                           #
+ # -----                                                                       #
+ # Last Modified: Mon Apr 14 2025                                              #
+ # Modified By: Antonio J. Reid                                                #
+ # -----                                                                       #
+ # Copyright (c) 2025 10xAigency                                               #
+ # -----                                                                       #
+ # HISTORY:                                                                    #
+ # Date      	By	Comments                                                   #
+ # ----------	---	---------------------------------------------------------  #
+
+
+
+
 import math
 from typing import Dict, List, Optional, Union
 
-import tiktoken
-from openai import (
-    APIError,
-    AsyncAzureOpenAI,
-    AsyncOpenAI,
-    AuthenticationError,
-    OpenAIError,
-    RateLimitError,
-)
-from openai.types.chat import ChatCompletion, ChatCompletionMessage
+import httpx
 from tenacity import (
     retry,
     retry_if_exception_type,
@@ -213,25 +222,9 @@ class LLM:
                 else None
             )
 
-            # Initialize tokenizer
-            try:
-                self.tokenizer = tiktoken.encoding_for_model(self.model)
-            except KeyError:
-                # If the model is not in tiktoken's presets, use cl100k_base as default
-                self.tokenizer = tiktoken.get_encoding("cl100k_base")
-
-            if self.api_type == "azure":
-                self.client = AsyncAzureOpenAI(
-                    base_url=self.base_url,
-                    api_key=self.api_key,
-                    api_version=self.api_version,
-                )
-            elif self.api_type == "aws":
-                self.client = BedrockClient()
-            else:
-                self.client = AsyncOpenAI(api_key=self.api_key, base_url=self.base_url)
-
-            self.token_counter = TokenCounter(self.tokenizer)
+            # Gemini does not require OpenAI tokenizers or client objects
+            # Store config values for Gemini API usage
+            self.token_counter = None  # Not used with Gemini, but kept for compatibility
 
     def count_tokens(self, text: str) -> int:
         """Calculate the number of tokens in a text"""
@@ -244,6 +237,31 @@ class LLM:
 
     def update_token_count(self, input_tokens: int, completion_tokens: int = 0) -> None:
         """Update token counts"""
+    async def gemini_chat_completion(self, messages: list, **kwargs):
+        """
+        Sends a chat/completion request to the Gemini API.
+        """
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self.api_key,
+        }
+        endpoint = f"{self.base_url}models/{self.model}:generateContent"
+        payload = {
+            "contents": messages,
+            "generationConfig": {
+                "temperature": self.temperature,
+                "maxOutputTokens": self.max_tokens
+            }
+        }
+        async with httpx.AsyncClient(timeout=60) as client:
+            resp = await client.post(endpoint, headers=headers, json=payload)
+            try:
+                resp.raise_for_status()
+            except httpx.HTTPStatusError as e:
+                logger.error(f"Gemini API error: {e} | Response: {resp.text}")
+                raise
+            return resp.json()
+
         # Only track tokens if max_input_tokens is set
         self.total_input_tokens += input_tokens
         self.total_completion_tokens += completion_tokens
@@ -424,6 +442,14 @@ class LLM:
                 )
 
             if not stream:
+                # Gemini API call
+                gemini_response = await self.gemini_chat_completion(messages)
+                # Gemini's response typically has the format: {'candidates': [{'content': {'parts': [{'text': ...}]}}]}
+                try:
+                    return gemini_response['candidates'][0]['content']['parts'][0]['text']
+                except (KeyError, IndexError):
+                    logger.error(f"Unexpected Gemini response format: {gemini_response}")
+                    raise ValueError("Gemini API response format error")
                 # Non-streaming request
                 response = await self.client.chat.completions.create(
                     **params, stream=False
